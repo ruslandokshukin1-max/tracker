@@ -16,9 +16,9 @@ jobs:
           {"name":"tracker","version":"1.0.0","scripts":{"release":"aiot release"},"devDependencies":{"aiot-toolkit":"latest"}}
           X
           cat > src/manifest.json <<'X'
-          {"package":"com.my.tracker","name":"Трекер","versionName":"1.0.0","versionCode":1,"minPlatformVersion":1000,
+          {"package":"com.my.tracker","name":"Трекер","versionName":"1.2.0","versionCode":3,"minPlatformVersion":1000,
            "icon":"/common/logo.png","deviceTypeList":["watch"],
-           "features":[{"name":"system.geolocation"},{"name":"system.storage"}],
+           "features":[{"name":"system.geolocation"},{"name":"system.storage"},{"name":"system.fetch"}],
            "permissions":[{"name":"hapjs.permission.LOCATION"}],
            "config":{"designWidth":466,"background":{"features":["system.geolocation"]}},
            "router":{"entry":"pages/index","pages":{"pages/index":{"component":"index"}}}}
@@ -71,12 +71,17 @@ jobs:
           cat > src/pages/index/index.ux <<'X'
           <template>
             <div class="page">
-              <div class="col" if="{{!qr}}">
+              <div class="col" if="{{!qr && !map}}">
                 <text class="big">{{km}} км</text>
                 <text class="t">{{msg}} · точек {{count}}</text>
                 <input class="b" type="button" value="{{on ? 'Пауза' : 'Старт'}}" onclick="toggle" />
+                <input class="b" type="button" value="Маршрут" onclick="route" />
                 <input class="b" type="button" value="На телефон" onclick="show" />
                 <input class="b red" type="button" value="{{sure ? 'Точно стереть?' : 'Стереть'}}" onclick="clear" />
+              </div>
+              <div class="map" if="{{map}}" onclick="hide">
+                <div for="{{dots}}" class="dot" style="left: {{$item.x}}px; top: {{$item.y}}px; background-color: {{$item.c}};"></div>
+                <text class="cap">{{cap}}</text>
               </div>
               <div class="col" if="{{qr}}">
                 <div class="white"><qrcode value="{{qr}}" class="qr"></qrcode></div>
@@ -90,19 +95,99 @@ jobs:
           </template>
           <script>
           const URL = '__MAP__'
+          import fetch from '@system.fetch'
           export default {
-            private: { km: '0.00', msg: '', count: 0, on: false, sure: false, qr: '', part: 1, parts: 1 },
+            private: { km: '0.00', msg: '', count: 0, on: false, sure: false, qr: '', part: 1, parts: 1, map: false, dots: [], cap: '' },
             onInit() { this.tick(); this.timer = setInterval(() => this.tick(), 1000) },
             onDestroy() { clearInterval(this.timer) },
             tick() {
               const s = this.$app.$def.s
               this.km = s.km.toFixed(2); this.msg = s.msg; this.count = s.pts.length; this.on = s.on
+                if (this.map && s.pts.length !== this.seen) this.plot()
             },
             toggle() { const a = this.$app.$def; a.s.on ? a.stop() : a.start(); this.tick() },
             clear() {
               if (!this.sure) { this.sure = true; return }
               this.$app.$def.clear(); this.sure = false; this.tick()
             },
+              route() { this.map = true; this.ways = []; this.note = ''; this.plot(); this.load() },
+              hide() { this.map = false },
+              plot() {
+                const today = new Date().toDateString()
+                this.seen = this.$app.$def.s.pts.length
+              const pts = this.$app.$def.s.pts.filter(p => new Date(p[0] * 1000).toDateString() === today)
+                if (!pts.length) { this.dots = []; this.cap = 'Сегодня точек нет'; return }
+                const k = Math.cos(pts[0][1] * Math.PI / 180) * 111320
+                const xy = pts.map(p => [p[2] * k, -p[1] * 111320, p[0]])
+                const xs = xy.map(p => p[0]), ys = xy.map(p => p[1])
+                const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys)
+                const span = Math.max(x1 - x0, y1 - y0, 100)
+                const f = 300 / span
+                this.span = span
+              this.box = [pts[0], pts.reduce((a, p) => [0, Math.min(a[1], p[1]), Math.min(a[2], p[2])], [0, 90, 180]), pts.reduce((a, p) => [0, Math.max(a[1], p[1]), Math.max(a[2], p[2])], [0, -90, -180])]
+              const sc = p => ({ x: Math.round(233 + (p[0] - (x0 + x1) / 2) * f) - 4, y: Math.round(233 + (p[1] - (y0 + y1) / 2) * f) - 4, c: '#42a5f5' })
+                let len = 0
+                for (let i = 1; i < xy.length; i++) len += Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]) * f
+                const step = Math.max(6, len / 150)
+                const dots = []
+                for (let i = 1; i < xy.length; i++) {
+                  const a = xy[i - 1], b = xy[i]
+                  if (b[2] - a[2] > 300) continue
+                  const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * f / step)
+                  for (let j = 0; j < n; j++) dots.push(sc([a[0] + (b[0] - a[0]) * j / n, a[1] + (b[1] - a[1]) * j / n]))
+                }
+                const every = Math.ceil(dots.length / 200) || 1
+                const out = dots.filter((d, i) => i % every === 0)
+                out.push(Object.assign(sc(xy[0]), { c: '#4caf50' }))
+                out.push(Object.assign(sc(xy[xy.length - 1]), { c: '#f44336' }))
+                              const roads = []
+                let gap = 8
+                const total = this.ways.reduce((sum, w) => sum + w.reduce((t, g, i) => i ? t + Math.hypot((g.lon - w[i - 1].lon) * k, (g.lat - w[i - 1].lat) * 111320) * f : 0, 0), 0)
+                gap = Math.max(gap, total / 250)
+                this.ways.forEach(w => {
+                  for (let i = 1; i < w.length; i++) {
+                    const a = [w[i - 1].lon * k, -w[i - 1].lat * 111320], b = [w[i].lon * k, -w[i].lat * 111320]
+                    const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * f / gap)
+                    for (let j = 0; j < n && roads.length < 300; j++) {
+                      const d = sc([a[0] + (b[0] - a[0]) * j / n, a[1] + (b[1] - a[1]) * j / n])
+                      if (Math.hypot(d.x - 229, d.y - 229) < 225) { d.c = '#666666'; roads.push(d) }
+                    }
+                  }
+                })
+                this.dots = roads.concat(out)
+                this.cap = this.note || 'Ширина ' + Math.round(span) + ' м'
+              },
+              load() {
+                if (!this.box) return
+                if (this.span > 3000) { this.note = 'Маршрут большой, без улиц'; this.plot(); return }
+                const [, lo, hi] = this.box
+                const m = 0.002
+                const q = '[out:json][timeout:10];way[highway~"^(primary|secondary|tertiary|residential|living_street|pedestrian)$"](' +
+                  [lo[1] - m, lo[2] - m, hi[1] + m, hi[2] + m].join(',') + ');out geom 80;'
+                let done = false
+                const finish = (ways, note) => {
+                  if (done) return
+                  done = true
+                  clearTimeout(limit)
+                  this.ways = ways; this.note = note
+                  if (this.map) this.plot()
+                }
+                const limit = setTimeout(() => finish([], 'Нет интернета, без карты'), 15000)
+                this.note = 'Загружаю карту'
+                this.plot()
+                fetch.fetch({
+                  url: 'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q),
+                  header: { 'User-Agent': 'watch-tracker/1.2' },
+                  responseType: 'text',
+                  success: r => {
+                    try {
+                      if (r.code !== 200) throw new Error()
+                      finish(JSON.parse(r.data).elements.map(e => e.geometry), '© OpenStreetMap')
+                    } catch (e) { finish([], 'Карта недоступна: ' + r.code) }
+                  },
+                  fail: () => finish([], 'Нет интернета, без карты')
+                })
+              },
             show() {
               if (!this.count) return
               this.parts = Math.ceil(this.count / 40); this.part = this.parts; this.draw()
@@ -126,8 +211,11 @@ jobs:
           .col { flex-direction: column; align-items: center; }
           .big { font-size: 56px; color: #ffffff; }
           .t { font-size: 24px; color: #aaaaaa; margin: 6px; }
-          .b { width: 260px; height: 66px; margin: 6px; border-radius: 33px; background-color: #1565c0; color: #ffffff; font-size: 28px; }
+          .b { width: 260px; height: 58px; margin: 4px; border-radius: 29px; background-color: #1565c0; color: #ffffff; font-size: 28px; }
           .red { background-color: #7f1d1d; }
+          .map { width: 466px; height: 466px; }
+          .dot { position: absolute; width: 8px; height: 8px; border-radius: 4px; }
+          .cap { position: absolute; left: 83px; top: 408px; width: 300px; text-align: center; font-size: 22px; color: #aaaaaa; }
           .white { background-color: #ffffff; padding: 10px; }
           .qr { width: 280px; height: 280px; }
           .s { width: 130px; height: 56px; margin: 4px; border-radius: 28px; background-color: #333333; color: #ffffff; font-size: 24px; }
@@ -145,3 +233,4 @@ jobs:
           npm run release
       - uses: actions/upload-artifact@v4
         with: {name: tracker-rpk, path: app/dist/*.rpk, if-no-files-found: error}
+
