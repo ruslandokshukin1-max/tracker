@@ -1,0 +1,46 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мои перемещения</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>body{margin:0;font:16px sans-serif}#bar{padding:8px;display:flex;gap:8px;align-items:center}#map{height:calc(100vh - 52px)}select,button{font-size:16px;padding:4px}</style>
+<div id="bar"><select id="day"></select><button id="del">Стереть всё</button><span id="info"></span></div><div id="map"></div>
+<script>
+const all = JSON.parse(localStorage.getItem('pts') || '{}');
+function load() {
+  let prev = [0, 0, 0];
+  for (const s of location.hash.slice(1).split('_').filter(Boolean)) {
+    prev = s.split('.').map((x, i) => prev[i] + parseInt(x, 36));
+    if (prev.every(Number.isFinite)) all[prev[0]] = [prev[1] / 1e5, prev[2] / 1e5];
+  }
+  localStorage.setItem('pts', JSON.stringify(all));
+  history.replaceState(null, '', location.pathname);
+}
+const map = L.map('map').setView([52.23, 21.01], 11);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {attribution: '© OpenStreetMap'}).addTo(map);
+let layer = L.layerGroup().addTo(map);
+const dayOf = t => new Date(t * 1000).toLocaleDateString('ru');
+function draw() {
+  layer.clearLayers();
+  const ts = Object.keys(all).map(Number).sort((a, b) => a - b).filter(t => dayOf(t) === day.value);
+  info.textContent = 'точек: ' + ts.length;
+  if (!ts.length) return;
+  let line = [];
+  ts.forEach((t, i) => {
+    if (i && t - ts[i - 1] > 300) { L.polyline(line).addTo(layer); line = []; }
+    line.push(all[t]);
+    L.circleMarker(all[t], {radius: 3}).bindPopup(new Date(t * 1000).toLocaleTimeString('ru')).addTo(layer);
+  });
+  L.polyline(line).addTo(layer);
+  map.fitBounds(ts.map(t => all[t]), {maxZoom: 17});
+}
+function refresh() {
+  load();
+  const days = [...new Set(Object.keys(all).sort((a, b) => b - a).map(t => dayOf(+t)))];
+  day.innerHTML = days.map(d => `<option>${d}</option>`).join('');
+  draw();
+}
+day.onchange = draw;
+del.onclick = () => { if (confirm('Стереть всю историю на телефоне?')) { localStorage.removeItem('pts'); location.reload(); } };
+onhashchange = refresh;
+refresh();
+</script></html>
