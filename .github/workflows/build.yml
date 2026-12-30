@@ -1,0 +1,147 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  rpk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 20}
+      - name: Создать проект
+        env:
+          MAP_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: |
+          mkdir -p app/src/pages/index app/src/common app/sign && cd app
+          cat > package.json <<'X'
+          {"name":"tracker","version":"1.0.0","scripts":{"release":"aiot release"},"devDependencies":{"aiot-toolkit":"latest"}}
+          X
+          cat > src/manifest.json <<'X'
+          {"package":"com.my.tracker","name":"Трекер","versionName":"1.0.0","versionCode":1,"minPlatformVersion":1000,
+           "icon":"/common/logo.png","deviceTypeList":["watch"],
+           "features":[{"name":"system.geolocation"},{"name":"system.storage"}],
+           "permissions":[{"name":"hapjs.permission.LOCATION"}],
+           "config":{"designWidth":466,"background":{"features":["system.geolocation"]}},
+           "router":{"entry":"pages/index","pages":{"pages/index":{"component":"index"}}}}
+          X
+          cat > src/app.ux <<'X'
+          <script>
+          import geo from '@system.geolocation'
+          import storage from '@system.storage'
+          function dist(a, b) {
+            const x = (b[2] - a[2]) * 111320 * Math.cos(a[1] * Math.PI / 180)
+            const y = (b[1] - a[1]) * 111320
+            return Math.sqrt(x * x + y * y)
+          }
+          export default {
+            s: { pts: [], km: 0, on: false, msg: 'Загрузка' },
+            onCreate() {
+              storage.get({ key: 'track', success: d => {
+                if (d) { const o = JSON.parse(d); this.s.pts = o.pts; this.s.km = o.km }
+                this.start()
+              }, fail: () => this.start() })
+            },
+            start() {
+              this.s.on = true
+              this.s.msg = 'Ищу GPS'
+              geo.subscribe({
+                callback: p => this.add(p),
+                fail: (d, c) => { this.s.on = false; this.s.msg = 'Ошибка GPS ' + c }
+              })
+            },
+            stop() { geo.unsubscribe(); this.s.on = false; this.s.msg = 'Пауза' },
+            add(p) {
+              if (p.accuracy > 80) { this.s.msg = 'Слабый GPS'; return }
+              this.s.msg = 'Идёт запись'
+              const n = [Math.round(Date.now() / 1000), p.latitude, p.longitude]
+              const last = this.s.pts[this.s.pts.length - 1]
+              if (last) {
+                const d = dist(last, n)
+                if (d < 25) return
+                if (n[0] - last[0] < 300) this.s.km += d / 1000
+              }
+              this.s.pts.push(n)
+              if (this.s.pts.length > 1500) this.s.pts.shift()
+              this.save()
+            },
+            clear() { this.s.pts = []; this.s.km = 0; this.save() },
+            save() { storage.set({ key: 'track', value: JSON.stringify({ pts: this.s.pts, km: this.s.km }) }) }
+          }
+          </script>
+          X
+          cat > src/pages/index/index.ux <<'X'
+          <template>
+            <div class="page">
+              <div class="col" if="{{!qr}}">
+                <text class="big">{{km}} км</text>
+                <text class="t">{{msg}} · точек {{count}}</text>
+                <input class="b" type="button" value="{{on ? 'Пауза' : 'Старт'}}" onclick="toggle" />
+                <input class="b" type="button" value="На телефон" onclick="show" />
+                <input class="b red" type="button" value="{{sure ? 'Точно стереть?' : 'Стереть'}}" onclick="clear" />
+              </div>
+              <div class="col" if="{{qr}}">
+                <div class="white"><qrcode value="{{qr}}" class="qr"></qrcode></div>
+                <text class="t">{{part}} из {{parts}}</text>
+                <div>
+                  <input class="s" type="button" value="Назад" onclick="close" />
+                  <input class="s" type="button" value="Далее" onclick="next" />
+                </div>
+              </div>
+            </div>
+          </template>
+          <script>
+          const URL = '__MAP__'
+          export default {
+            private: { km: '0.00', msg: '', count: 0, on: false, sure: false, qr: '', part: 1, parts: 1 },
+            onInit() { this.tick(); this.timer = setInterval(() => this.tick(), 1000) },
+            onDestroy() { clearInterval(this.timer) },
+            tick() {
+              const s = this.$app.$def.s
+              this.km = s.km.toFixed(2); this.msg = s.msg; this.count = s.pts.length; this.on = s.on
+            },
+            toggle() { const a = this.$app.$def; a.s.on ? a.stop() : a.start(); this.tick() },
+            clear() {
+              if (!this.sure) { this.sure = true; return }
+              this.$app.$def.clear(); this.sure = false; this.tick()
+            },
+            show() {
+              if (!this.count) return
+              this.parts = Math.ceil(this.count / 40); this.part = this.parts; this.draw()
+            },
+            draw() {
+              const pts = this.$app.$def.s.pts.slice((this.part - 1) * 40, this.part * 40)
+              let prev = [0, 0, 0]
+              this.qr = URL + '#' + pts.map(p => {
+                const v = [p[0], Math.round(p[1] * 1e5), Math.round(p[2] * 1e5)]
+                const r = v.map((x, i) => (x - prev[i]).toString(36)).join('.')
+                prev = v
+                return r
+              }).join('_')
+            },
+            next() { this.part = this.part % this.parts + 1; this.draw() },
+            close() { this.qr = '' }
+          }
+          </script>
+          <style>
+          .page { width: 466px; height: 466px; background-color: #000000; justify-content: center; align-items: center; }
+          .col { flex-direction: column; align-items: center; }
+          .big { font-size: 56px; color: #ffffff; }
+          .t { font-size: 24px; color: #aaaaaa; margin: 6px; }
+          .b { width: 260px; height: 66px; margin: 6px; border-radius: 33px; background-color: #1565c0; color: #ffffff; font-size: 28px; }
+          .red { background-color: #7f1d1d; }
+          .white { background-color: #ffffff; padding: 10px; }
+          .qr { width: 280px; height: 280px; }
+          .s { width: 130px; height: 56px; margin: 4px; border-radius: 28px; background-color: #333333; color: #ffffff; font-size: 24px; }
+          </style>
+          X
+          sed -i "s#__MAP__#$MAP_URL#" src/pages/index/index.ux
+          python3 - <<'X'
+          import zlib, struct
+          c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+          raw = (b'\0' + bytes([21, 101, 192]) * 128) * 128
+          open('src/common/logo.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 128, 128, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress(raw)) + c(b'IEND', b''))
+          X
+          openssl req -newkey rsa:2048 -nodes -keyout sign/private.pem -x509 -days 3650 -out sign/certificate.pem -subj /CN=tracker
+          npm install
+          npm run release
+      - uses: actions/upload-artifact@v4
+        with: {name: tracker-rpk, path: app/dist/*.rpk, if-no-files-found: error}
